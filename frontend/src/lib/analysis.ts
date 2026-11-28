@@ -474,7 +474,7 @@ function describeScores(s: ScoreBreakdown, m: SpeechMetrics): Record<ScoreKey, s
   const pacing =
     m.wpm > 165
       ? `${m.wpm} WPM is fast. Listeners need room to absorb each point.`
-      : m.wpm < 110
+      : m.wpm < 120
         ? `${m.wpm} WPM is slow. It can read as hesitant.`
         : `${m.wpm} WPM sits in the clear, conversational range (120–165).`;
 

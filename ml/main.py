@@ -264,6 +264,9 @@ def run_transcription(audio_path: str) -> dict:
         vad_parameters={"min_silence_duration_ms": 500},
         word_timestamps=True,
         initial_prompt=FILLER_PROMPT,
+        # initial_prompt is dropped after the first 30 s window when not conditioning
+        # on previous text; hotwords are re-injected into every window's prompt.
+        hotwords=FILLER_PROMPT,
         condition_on_previous_text=False,  # avoids repetition/hallucination loops
     )
 
@@ -323,6 +326,11 @@ async def transcribe_audio(file: UploadFile = File(...)):
 
         print("[STAGE 3/3] Fusion...", flush=True)
         fused = fuse(transcription["segments"], acoustics)
+        if not fused:
+            raise HTTPException(
+                status_code=422,
+                detail="No clear speech detected. Check your microphone and try again.",
+            )
 
         total_elapsed = round(time.time() - pipeline_start, 2)
         print(f"PIPELINE COMPLETE in {total_elapsed}s", flush=True)

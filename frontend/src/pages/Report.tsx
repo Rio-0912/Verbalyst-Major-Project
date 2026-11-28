@@ -203,6 +203,22 @@ const Report = () => {
     );
   }
 
+  if (data && !analysis) {
+    return (
+      <DashboardLayout>
+        <div className="brutal-card bg-card p-8 max-w-md">
+          <p className="font-display font-black text-lg mb-2">No speech found</p>
+          <p className="text-sm text-muted-foreground mb-4">
+            This recording didn't contain any clear speech to analyse. Try again closer to the microphone.
+          </p>
+          <button onClick={() => navigate("/record")} className="brutal-btn bg-foreground text-background text-sm rounded-lg">
+            Record again
+          </button>
+        </div>
+      </DashboardLayout>
+    );
+  }
+
   if (!data || !analysis) {
     return (
       <DashboardLayout>
