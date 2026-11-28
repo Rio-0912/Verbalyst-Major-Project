@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.env
+venv/
+env/
+ml/env/
+ml/run.log
+ml/slurm-*.out
+ml/models/
+node_modules/
+dist/
+*.tsbuildinfo
