@@ -56,6 +56,17 @@ FastAPI automatically generates interactive API documentation. Once the server i
 - **Swagger UI:** `http://127.0.0.1:8000/docs`
 - **ReDoc:** `http://127.0.0.1:8000/redoc`
 
-## Integration
+## Endpoints
 
-To integrate the actual model API, open `main.py` and look for the `process_audio` endpoint. There is a commented-out section where you can uncomment and adjust the `httpx` code to send the audio to your specific model endpoint.
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/health` | Backend + ML server + Cloudinary status |
+| POST | `/api/process-audio` | Upload audio → ML pipeline → stored analysis |
+| GET | `/api/analyses` | Session list (with scores/metrics, no word data) |
+| GET | `/api/analyses/{id}` | Full analysis |
+| PUT | `/api/analyses/{id}/scores` | Frontend scoring engine writes scores + feature vector |
+| PUT | `/api/analyses/{id}/feedback` | User self-rating (1–5): training label for `ml/train_scorer.py` |
+| DELETE | `/api/analyses/{id}` | Delete analysis (and its Cloudinary audio) |
+
+`GPU_API_URL` must point at the ML server (`ml/main.py`), e.g. the HPC node. Locally, run the ML
+server on a different port than this backend (e.g. 8001).
