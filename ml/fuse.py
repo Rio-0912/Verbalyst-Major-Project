@@ -1,77 +1,138 @@
+"""
+Fusion (pipeline v2): attach frame-accurate acoustics to every word and segment.
+
+Everything happens in memory — the old version round-tripped through shared
+files in outputs/, so two concurrent uploads could overwrite each other.
+
+Output keeps every v1 key (rms_energy, mean_pitch_hz, pitch_variance, is_pause)
+and adds:
+  word.acoustics:   loudness_db (rel. to speaker's loud speech), pitch_st
+                    (semitones vs. speaker median), voiced_ratio
+  segment summary:  the above + pitch_std_st, pitch_range_st
+"""
 import json
 import os
 
+import numpy as np
 
-def load_json(path):
-    with open(path) as f:
-        return json.load(f)
+from extract_acoustics import SILENCE_DB
 
 
-def find_acoustic_window(acoustics: list, t_start: float, t_end: float) -> dict:
-    overlapping = []
-    for window in acoustics:
-        if window["window_end"] > t_start and window["window_start"] < t_end:
-            overlapping.append(window)
+def _span_features(frames: dict, t0: float, t1: float, median_f0: float, detailed: bool) -> dict:
+    times = frames["times"]
+    m = (times >= t0) & (times < t1)
+    if not m.any():
+        # Very short word: take the nearest frame.
+        idx = int(np.clip(np.searchsorted(times, (t0 + t1) / 2), 0, len(times) - 1))
+        m = np.zeros_like(times, dtype=bool)
+        m[idx] = True
 
-    if not overlapping:
-        return {
-            "rms_energy": 0.0,
-            "mean_pitch_hz": 0.0,
-            "pitch_variance": 0.0,
-            "is_pause": False
-        }
+    rms = frames["rms"][m]
+    rel_db = frames["rel_db"][m]
+    f0 = frames["f0"][m]
+    voiced = f0[~np.isnan(f0)]
 
-    return {
-        "rms_energy": round(sum(w["rms_energy"] for w in overlapping) / len(overlapping), 6),
-        "mean_pitch_hz": round(sum(w["mean_pitch_hz"] for w in overlapping) / len(overlapping), 3),
-        "pitch_variance": round(sum(w["pitch_variance"] for w in overlapping) / len(overlapping), 3),
-        "is_pause": any(w["is_pause"] for w in overlapping)
+    loud = float(np.mean(rel_db))
+    feats = {
+        "rms_energy": round(float(np.mean(rms)), 6),
+        "mean_pitch_hz": round(float(np.median(voiced)) if len(voiced) else 0.0, 3),
+        "pitch_variance": round(float(np.var(voiced)) if len(voiced) else 0.0, 3),
+        "is_pause": bool(float(np.median(rel_db)) < SILENCE_DB),
+        "loudness_db": round(loud, 2),
+        "voiced_ratio": round(float(len(voiced) / len(f0)), 3),
+        "pitch_st": (
+            round(float(12.0 * np.log2(np.median(voiced) / median_f0)), 3)
+            if len(voiced) and median_f0 > 0 else None
+        ),
     }
+    if detailed:
+        if len(voiced) > 5 and median_f0 > 0:
+            st = 12.0 * np.log2(voiced / median_f0)
+            feats["pitch_std_st"] = round(float(np.std(st)), 3)
+            feats["pitch_range_st"] = round(float(np.percentile(st, 90) - np.percentile(st, 10)), 3)
+        else:
+            feats["pitch_std_st"] = 0.0
+            feats["pitch_range_st"] = 0.0
+    return feats
 
 
-def fuse(words_path: str, acoustics_path: str, segments_path: str) -> list:
-    words = load_json(words_path)
-    acoustics = load_json(acoustics_path)
-    segments = load_json(segments_path)
+SPEECH_DB = -30.0     # frame counts as "speech" for boundary refinement
+MIN_WORD_S = 0.08
 
+
+def _refine_span(frames: dict, t0: float, t1: float) -> tuple:
+    """Whisper often stretches the first word of a segment back over the
+    preceding silence. Shrink [t0, t1] to the frames that actually contain
+    speech energy, so pauses and speaking rate are measured correctly."""
+    times, rel_db = frames["times"], frames["rel_db"]
+    m = (times >= t0) & (times < t1) & (rel_db > SPEECH_DB)
+    if not m.any():
+        return t0, t1
+    idx = np.nonzero(m)[0]
+    hop = float(times[1] - times[0]) if len(times) > 1 else 0.01
+    new0, new1 = float(times[idx[0]]), float(times[idx[-1]]) + hop
+    if new1 - new0 < MIN_WORD_S:
+        return t0, t1
+    return round(max(t0, new0), 3), round(min(t1, new1), 3)
+
+
+def _is_hallucination(seg: dict, frames: dict) -> bool:
+    """Whisper invents text ("Thank you for watching.") over silence/noise.
+    Drop segments with no voiced, audible frames at all."""
+    times = frames["times"]
+    m = (times >= seg["start"]) & (times < max(seg["end"], seg["start"] + 0.05))
+    if not m.any():
+        return True
+    audible = frames["rel_db"][m] > SPEECH_DB
+    voiced = ~np.isnan(frames["f0"][m])
+    return not bool((audible & voiced).any())
+
+
+def fuse(segments: list, acoustics: dict) -> list:
+    frames = acoustics["frames"]
+    median_f0 = acoustics["profile"]["median_pitch_hz"]
     fused = []
-
-    for segment in segments:
-        fused_segment = {
-            "start": segment["start"],
-            "end": segment["end"],
-            "text": segment["text"],
-            "acoustic_summary": find_acoustic_window(acoustics, segment["start"], segment["end"]),
-            "words": []
-        }
-
-        for word in segment["words"]:
-            acoustic = find_acoustic_window(acoustics, word["start"], word["end"])
-            fused_word = {
-                "word": word["word"],
-                "start": word["start"],
-                "end": word["end"],
-                "probability": word["probability"],
-                "acoustics": acoustic
-            }
-            fused_segment["words"].append(fused_word)
-
-        fused.append(fused_segment)
-
+    for seg in segments:
+        if _is_hallucination(seg, frames):
+            print(f"  Dropping likely hallucinated segment: {seg['text']!r}", flush=True)
+            continue
+        words = []
+        for w in seg["words"]:
+            s, e = _refine_span(frames, w["start"], w["end"])
+            words.append({
+                "word": w["word"],
+                "start": s,
+                "end": e,
+                "raw_start": w["start"],
+                "raw_end": w["end"],
+                "probability": w["probability"],
+                "acoustics": _span_features(frames, s, e, median_f0, detailed=False),
+            })
+        if not words:
+            continue
+        seg_start, seg_end = words[0]["start"], max(w["end"] for w in words)
+        fused.append({
+            "start": seg_start,
+            "end": seg_end,
+            "text": seg["text"],
+            "acoustic_summary": _span_features(frames, seg_start, seg_end, median_f0, detailed=True),
+            "words": words,
+        })
     return fused
 
 
 if __name__ == "__main__":
-    output_dir = "outputs"
+    # Offline check: re-fuse the saved Whisper output with fresh acoustics.
+    #   python fuse.py ./audio.mp3
+    import sys
+    from extract_acoustics import extract_acoustics
 
-    fused_data = fuse(
-        words_path=os.path.join(output_dir, "words.json"),
-        acoustics_path=os.path.join(output_dir, "acoustics.json"),
-        segments_path=os.path.join(output_dir, "segments.json")
-    )
-
-    output_path = os.path.join(output_dir, "fused.json")
-    with open(output_path, "w") as f:
-        json.dump(fused_data, f, indent=2)
-
-    print(f"Fusion complete. Saved to: {output_path}")
+    audio = sys.argv[1] if len(sys.argv) > 1 else "./audio.mp3"
+    with open(os.path.join("outputs", "segments.json")) as f:
+        segments = json.load(f)
+    ac = extract_acoustics(audio)
+    fused = fuse(segments, ac)
+    with open(os.path.join("outputs", "fused.json"), "w") as f:
+        json.dump(fused, f, indent=2)
+    print(json.dumps(ac["profile"], indent=2))
+    print(f"Fusion complete: {len(fused)} segments")

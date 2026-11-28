@@ -1,110 +1,137 @@
-import librosa
-import numpy as np
+"""
+Frame-level acoustic feature extraction (pipeline v2).
+
+Instead of running pyin separately on independent 0.5 s chunks (slow, smears
+features across neighbouring words, absolute thresholds that depend on mic
+gain), we decode once to 16 kHz mono, then compute pitch and loudness on a
+fine 10 ms grid over the whole file. `fuse.py` aggregates these frames exactly
+inside each word / segment span.
+
+All loudness values are *relative* to the speaker's own loud speech (95th
+percentile of frame dB), so scores do not depend on microphone gain.
+"""
 import json
 import os
+
 import av
-import soundfile as sf
+import librosa
+import numpy as np
+
+SR = 16000
+HOP = 160            # 10 ms
+FRAME = 1024         # 64 ms analysis window (>= 2 periods of 65 Hz)
+FMIN = 65.0          # speech pitch range — narrower than C2..C7 to avoid octave errors
+FMAX = 500.0
+SILENCE_DB = -35.0   # frames this far below loud speech are treated as silence
 
 
-def _convert_to_wav(audio_path: str) -> str:
-    wav_path = audio_path.rsplit(".", 1)[0] + "_converted.wav"
+def load_audio(audio_path: str) -> np.ndarray:
+    """Decode any container/codec PyAV understands (mp3, wav, m4a, webm/opus, ogg)
+    to float32 mono at 16 kHz."""
     container = av.open(audio_path)
-    stream = container.streams.audio[0]
-    frames = []
-    for frame in container.decode(stream):
-        frame_np = frame.to_ndarray()
-        if frame_np.ndim > 1:
-            frame_np = frame_np.mean(axis=0)
-        frames.append(frame_np)
-    container.close()
-    audio_data = np.concatenate(frames).astype(np.float32)
-    if audio_data.max() > 1.0:
-        audio_data = audio_data / 32768.0
-    sf.write(wav_path, audio_data, stream.rate)
-    return wav_path
-
-
-def extract_acoustics(audio_path: str, hop_duration: float = 0.5) -> list:
-    print(f"Loading audio: {audio_path}", flush=True)
-
-    wav_path = None
-    ext = os.path.splitext(audio_path)[1].lower()
-    if ext != ".wav":
-        print("Converting to WAV via ffmpeg...", flush=True)
-        wav_path = _convert_to_wav(audio_path)
-        load_path = wav_path
-    else:
-        load_path = audio_path
-
     try:
-        y, sr = librosa.load(load_path, sr=None, mono=True)
-
-        total_duration = librosa.get_duration(y=y, sr=sr)
-        hop_length = int(sr * hop_duration)
-
-        print(f"Sample Rate: {sr}Hz | Duration: {total_duration:.2f}s", flush=True)
-
-        features = []
-        num_windows = int(np.ceil(total_duration / hop_duration))
-
-        for i in range(num_windows):
-            start_sample = i * hop_length
-            end_sample = min(start_sample + hop_length, len(y))
-            window = y[start_sample:end_sample]
-
-            t_start = round(i * hop_duration, 3)
-            t_end = round(min((i + 1) * hop_duration, total_duration), 3)
-
-            rms = float(np.sqrt(np.mean(window ** 2)))
-
-            f0, voiced_flag, _ = librosa.pyin(
-                window,
-                fmin=librosa.note_to_hz('C2'),
-                fmax=librosa.note_to_hz('C7'),
-                sr=sr
-            )
-            voiced_f0 = f0[voiced_flag] if f0 is not None else np.array([])
-            mean_pitch = float(np.mean(voiced_f0)) if len(voiced_f0) > 0 else 0.0
-            pitch_variance = float(np.var(voiced_f0)) if len(voiced_f0) > 0 else 0.0
-
-            if len(window) > 0:
-                mfccs = librosa.feature.mfcc(y=window, sr=sr, n_mfcc=13)
-                mfcc_means = mfccs.mean(axis=1).tolist()
-            else:
-                mfcc_means = [0.0] * 13
-
-            is_pause = rms < 0.01
-
-            features.append({
-                "window_start": t_start,
-                "window_end": t_end,
-                "rms_energy": round(rms, 6),
-                "mean_pitch_hz": round(mean_pitch, 3),
-                "pitch_variance": round(pitch_variance, 3),
-                "mfcc_means": [round(v, 4) for v in mfcc_means],
-                "is_pause": is_pause
-            })
-
-            if i % 20 == 0:
-                print(f"  Processed window {i+1}/{num_windows} ({t_start:.1f}s)", flush=True)
-
-        print(f"Acoustic extraction complete. {len(features)} windows.", flush=True)
-        return features
-
+        stream = container.streams.audio[0]
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=SR)
+        chunks = []
+        for frame in container.decode(stream):
+            for out in resampler.resample(frame):
+                chunks.append(out.to_ndarray().reshape(-1))
+        for out in resampler.resample(None):  # flush
+            chunks.append(out.to_ndarray().reshape(-1))
     finally:
-        if wav_path and os.path.exists(wav_path):
-            os.remove(wav_path)
+        container.close()
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(chunks).astype(np.float32)
+
+
+def extract_frames(y: np.ndarray) -> dict:
+    """Return per-frame arrays on a 10 ms grid."""
+    if len(y) < FRAME:
+        y = np.pad(y, (0, FRAME - len(y)))
+
+    rms = librosa.feature.rms(y=y, frame_length=FRAME, hop_length=HOP)[0]
+    db = 20.0 * np.log10(rms + 1e-10)
+    ref_db = float(np.percentile(db, 95))
+    rel_db = db - ref_db
+
+    f0, voiced_flag, voiced_prob = librosa.pyin(
+        y, fmin=FMIN, fmax=FMAX, sr=SR, frame_length=FRAME, hop_length=HOP
+    )
+    n = min(len(rms), len(f0))
+    rms, rel_db, f0, voiced_flag = rms[:n], rel_db[:n], f0[:n], voiced_flag[:n]
+    # Only trust pitch where the frame is voiced AND not silence.
+    f0 = np.where(voiced_flag & (rel_db > SILENCE_DB), f0, np.nan)
+
+    times = librosa.frames_to_time(np.arange(n), sr=SR, hop_length=HOP)
+    return {"times": times, "rms": rms, "rel_db": rel_db, "f0": f0}
+
+
+def speaker_profile(frames: dict) -> dict:
+    """Global, gain-independent description of the speaker's voice."""
+    f0 = frames["f0"]
+    voiced = f0[~np.isnan(f0)]
+    rel_db = frames["rel_db"]
+    speech = rel_db[rel_db > SILENCE_DB]
+
+    if len(voiced) > 10:
+        median_f0 = float(np.median(voiced))
+        st = 12.0 * np.log2(voiced / median_f0)
+        pitch_std_st = float(np.std(st))
+        pitch_range_st = float(np.percentile(st, 90) - np.percentile(st, 10))
+    else:
+        median_f0, pitch_std_st, pitch_range_st = 0.0, 0.0, 0.0
+
+    # Noise floor vs. loud speech → rough recording SNR (dB).
+    noise_floor = float(np.percentile(rel_db, 10))
+    return {
+        "median_pitch_hz": round(median_f0, 2),
+        "pitch_std_st": round(pitch_std_st, 3),
+        "pitch_range_st": round(pitch_range_st, 3),
+        "loudness_std_db": round(float(np.std(speech)) if len(speech) else 0.0, 3),
+        "snr_db": round(-noise_floor, 2),
+        "voiced_ratio": round(float(len(voiced) / max(len(f0), 1)), 3),
+    }
+
+
+def legacy_windows(frames: dict, hop_duration: float = 0.5) -> list:
+    """Coarse 0.5 s windows, kept so the stored `acoustics` field keeps its shape."""
+    times, rms, rel_db, f0 = frames["times"], frames["rms"], frames["rel_db"], frames["f0"]
+    if len(times) == 0:
+        return []
+    total = float(times[-1]) + HOP / SR
+    out = []
+    for i in range(int(np.ceil(total / hop_duration))):
+        t0, t1 = i * hop_duration, min((i + 1) * hop_duration, total)
+        m = (times >= t0) & (times < t1)
+        v = f0[m]
+        v = v[~np.isnan(v)]
+        out.append({
+            "window_start": round(t0, 3),
+            "window_end": round(t1, 3),
+            "rms_energy": round(float(np.mean(rms[m])) if m.any() else 0.0, 6),
+            "mean_pitch_hz": round(float(np.mean(v)) if len(v) else 0.0, 3),
+            "pitch_variance": round(float(np.var(v)) if len(v) else 0.0, 3),
+            "is_pause": bool(m.any() and np.median(rel_db[m]) < SILENCE_DB),
+        })
+    return out
+
+
+def extract_acoustics(audio_path: str) -> dict:
+    print(f"Loading audio: {audio_path}", flush=True)
+    y = load_audio(audio_path)
+    print(f"Decoded {len(y) / SR:.2f}s @ {SR} Hz", flush=True)
+    frames = extract_frames(y)
+    profile = speaker_profile(frames)
+    print(f"Acoustic extraction complete. {len(frames['times'])} frames. Profile: {profile}", flush=True)
+    return {"frames": frames, "profile": profile, "windows": legacy_windows(frames)}
 
 
 if __name__ == "__main__":
-    audio_path = "./audio.mp3"
-    output_dir = "outputs"
-    os.makedirs(output_dir, exist_ok=True)
-
-    features = extract_acoustics(audio_path, hop_duration=0.5)
-
-    output_path = os.path.join(output_dir, "acoustics.json")
-    with open(output_path, "w") as f:
-        json.dump(features, f, indent=2)
-
-    print(f"Saved to: {output_path}")
+    import sys
+    path = sys.argv[1] if len(sys.argv) > 1 else "./audio.mp3"
+    result = extract_acoustics(path)
+    os.makedirs("outputs", exist_ok=True)
+    with open(os.path.join("outputs", "acoustics.json"), "w") as f:
+        json.dump(result["windows"], f, indent=2)
+    print(json.dumps(result["profile"], indent=2))

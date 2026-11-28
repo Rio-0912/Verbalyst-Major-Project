@@ -1,8 +1,7 @@
-torch
-torchvision
 faster-whisper
 nvidia-cublas-cu12
 nvidia-cudnn-cu12
+av>=11,<16  # faster-whisper 1.2 passes metadata_errors=, removed in PyAV 16+
 librosa
 soundfile
 numpy
