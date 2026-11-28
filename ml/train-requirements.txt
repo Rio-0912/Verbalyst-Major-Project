@@ -1,0 +1,5 @@
+pymongo>=4.0
+certifi
+numpy
+scipy
+scikit-learn
