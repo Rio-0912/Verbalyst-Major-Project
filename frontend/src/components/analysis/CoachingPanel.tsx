@@ -1,79 +1,61 @@
-import { CoachingInsight } from "@/lib/analysis";
-import { Clock, Activity, Mic, Eye, Pause, ThumbsUp } from "lucide-react";
+import { CoachingInsight, formatTime } from "@/lib/analysis";
+import { Clock, Activity, Volume2, Eye, Pause, ThumbsUp, MessageCircleWarning, Mic, Play } from "lucide-react";
 
-const iconMap = {
+const ICONS: Record<CoachingInsight["icon"], typeof Clock> = {
   pacing: Clock,
   monotone: Activity,
-  energy: Mic,
+  energy: Volume2,
   clarity: Eye,
   pause: Pause,
   positive: ThumbsUp,
+  filler: MessageCircleWarning,
+  mic: Mic,
 };
 
-const iconColorMap: Record<string, string> = {
-  pacing: "#f59e0b",
-  monotone: "#a78bfa",
-  energy: "#f97316",
-  clarity: "#ef4444",
-  pause: "#6b7280",
-  positive: "#22c55e",
+const SEVERITY: Record<CoachingInsight["severity"], { label: string; cls: string }> = {
+  high: { label: "Priority", cls: "bg-coral" },
+  medium: { label: "Improve", cls: "bg-secondary" },
+  low: { label: "Tip", cls: "bg-muted" },
+  positive: { label: "Strength", cls: "bg-mint" },
 };
 
-interface CoachingPanelProps {
-  insights: CoachingInsight[];
-}
-
-export default function CoachingPanel({ insights }: CoachingPanelProps) {
+export default function CoachingPanel({ insights, onSeek }: { insights: CoachingInsight[]; onSeek?: (t: number) => void }) {
   return (
-    <section id="zone-coaching" className="mb-12">
-      <div className="mb-6">
-        <h2 className="font-display font-black text-xl text-white">
-          Coaching Insights
-        </h2>
-        <p className="text-xs text-[#666] mt-1">
-          Specific, actionable advice derived from your speech data.
-        </p>
-      </div>
+    <section className="mb-8">
+      <h2 className="font-display font-black text-xl">Coaching insights</h2>
+      <p className="text-xs text-muted-foreground mt-1 mb-5">Ranked by impact, and tied to the exact moment in your speech.</p>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {insights.map((insight) => {
-          const Icon = iconMap[insight.icon] || Activity;
-          const iconColor = iconColorMap[insight.icon] || "#888";
-
+        {insights.map((ins) => {
+          const Icon = ICONS[ins.icon] || Activity;
+          const sev = SEVERITY[ins.severity];
           return (
-            <div
-              key={insight.id}
-              className="bg-[#111] border border-[#222] rounded-2xl p-6 flex flex-col gap-4 hover:border-[#333] transition-colors"
-            >
+            <article key={ins.id} className="brutal-card bg-card p-5 flex flex-col gap-3">
               <div className="flex items-start gap-3">
-                <div
-                  className="w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0"
-                  style={{ backgroundColor: `${iconColor}15` }}
-                >
-                  <Icon
-                    className="w-5 h-5"
-                    style={{ color: iconColor }}
-                    strokeWidth={2.5}
-                  />
+                <div className={`w-10 h-10 rounded-lg brutal-border flex items-center justify-center shrink-0 ${sev.cls}`}>
+                  <Icon className="w-5 h-5" strokeWidth={2.5} />
                 </div>
-                <h3 className="font-display font-black text-sm text-white leading-tight pt-2">
-                  {insight.title}
-                </h3>
+                <div className="min-w-0">
+                  <span className={`inline-block text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full brutal-border mb-1 ${sev.cls}`}>
+                    {sev.label}
+                  </span>
+                  <h3 className="font-display font-black text-base leading-tight">{ins.title}</h3>
+                </div>
               </div>
-
-              <p className="text-[13px] leading-relaxed text-[#999]">
-                {insight.body}
-              </p>
-
-              <div className="bg-[#0a0a0a] border border-[#1a1a1a] rounded-lg p-4">
-                <p className="text-[10px] uppercase tracking-[0.2em] font-black text-[#555] mb-2">
-                  What to do
-                </p>
-                <p className="text-[12px] leading-relaxed text-[#bbb]">
-                  {insight.fix}
-                </p>
+              <p className="text-sm leading-relaxed text-muted-foreground">{ins.body}</p>
+              <div className="bg-background brutal-border rounded-lg p-3 mt-auto">
+                <p className="text-[10px] uppercase tracking-[0.15em] font-black mb-1">What to do</p>
+                <p className="text-sm leading-relaxed">{ins.fix}</p>
               </div>
-            </div>
+              {onSeek && ins.time !== undefined && (
+                <button
+                  onClick={() => onSeek(ins.time!)}
+                  className="self-start inline-flex items-center gap-1.5 text-xs font-black uppercase tracking-wider hover:text-primary"
+                >
+                  <Play className="w-3.5 h-3.5" fill="currentColor" /> Hear it at {formatTime(ins.time)}
+                </button>
+              )}
+            </article>
           );
         })}
       </div>

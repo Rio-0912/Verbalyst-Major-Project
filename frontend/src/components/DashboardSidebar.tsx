@@ -1,12 +1,11 @@
 import { Link, useLocation } from "react-router-dom";
-import { LayoutDashboard, Mic, FileText, TrendingUp, Settings } from "lucide-react";
+import { LayoutDashboard, Mic, FileText, TrendingUp } from "lucide-react";
 
 const navItems = [
   { icon: LayoutDashboard, label: "Dashboard", path: "/dashboard" },
   { icon: Mic, label: "Record", path: "/record" },
   { icon: FileText, label: "Reports", path: "/report" },
   { icon: TrendingUp, label: "Progress", path: "/progress" },
-  { icon: Settings, label: "Settings", path: "/settings" },
 ];
 
 const DashboardSidebar = () => {
